@@ -70,6 +70,7 @@ type Config struct {
 	EmbeddingURL    string // Ollama URL for embeddings, e.g. http://localhost:11434
 	EmbeddingModel  string // Model for embeddings, e.g. nomic-embed-text
 	EmbeddingAPIKey string // API key for OpenAI embeddings (if using OpenAI instead of Ollama)
+	EmbeddingProvider string // "ollama" or "openai"; inferred from URL/API key when empty
 	// Stripe billing config — optional; billing endpoints respond "disabled" when unset.
 	StripeSecretKey       string
 	StripeWebhookSecret   string
@@ -130,13 +131,19 @@ func New(cfg Config) (*Server, error) {
 	// Initialize embeddings service for RAG if configured
 	if cfg.UseRAG && (cfg.EmbeddingURL != "" || cfg.EmbeddingAPIKey != "") {
 		embCfg := embeddings.Config{
-			BaseURL: cfg.EmbeddingURL,
-			Model:   cfg.EmbeddingModel,
-			APIKey:  cfg.EmbeddingAPIKey,
+			Provider: embeddings.Provider(cfg.EmbeddingProvider),
+			BaseURL:  cfg.EmbeddingURL,
+			Model:    cfg.EmbeddingModel,
+			APIKey:   cfg.EmbeddingAPIKey,
 		}
 		s.embeddings = embeddings.New(db, embCfg)
 		if s.embeddings.IsConfigured() {
-			fmt.Println("RAG embeddings service initialized")
+			if err := s.embeddings.EnsureSchema(context.Background()); err != nil {
+				fmt.Printf("warning: pgvector unavailable, RAG disabled: %v\n", err)
+				s.embeddings = nil
+			} else {
+				fmt.Println("RAG embeddings service initialized")
+			}
 		}
 	}
 
@@ -477,6 +484,11 @@ func (s *Server) createJob(c *gin.Context) {
 	// Rule-based notification routing for completed runs.
 	if status == "completed" {
 		go s.dispatchNotificationRules(p.Summary, p.Recommendations)
+	}
+
+	// Keep the semantic index current so RAG sees new runs without a manual reindex.
+	if status == "completed" && s.embeddings != nil && s.embeddings.IsConfigured() {
+		go s.indexJobEmbedding(p.Summary)
 	}
 
 	c.JSON(http.StatusCreated, gin.H{"id": id})
@@ -2627,6 +2639,7 @@ func ConfigFromEnv() Config {
 		EmbeddingURL:          os.Getenv("RUNRIGHT_EMBEDDING_URL"),
 		EmbeddingModel:        os.Getenv("RUNRIGHT_EMBEDDING_MODEL"),
 		EmbeddingAPIKey:       os.Getenv("RUNRIGHT_EMBEDDING_API_KEY"),
+		EmbeddingProvider:     os.Getenv("RUNRIGHT_EMBEDDING_PROVIDER"),
 		StripeSecretKey:       os.Getenv("STRIPE_SECRET_KEY"),
 		StripeWebhookSecret:   os.Getenv("STRIPE_WEBHOOK_SECRET"),
 		StripePricePro:        os.Getenv("STRIPE_PRICE_PRO"),

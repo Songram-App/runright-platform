@@ -147,11 +147,8 @@ func (s *Server) assistantExecuteTool(c *gin.Context) {
 		return
 	}
 
-	// Get user ID from auth context
-	userID := "anonymous"
-	if id, exists := c.Get("user_id"); exists {
-		userID = id.(string)
-	}
+	// Same identity the chat path uses, so authorization and the action log agree.
+	userID := c.GetString("user_email")
 
 	result, err := s.getAssistant().ExecuteTool(c.Request.Context(), req.ToolCall, userID, req.ConversationID)
 	if err != nil {
@@ -164,15 +161,11 @@ func (s *Server) assistantExecuteTool(c *gin.Context) {
 
 // assistantListActions handles GET /api/v1/assistant/actions
 func (s *Server) assistantListActions(c *gin.Context) {
-	// Get user ID from auth context
-	userID := "anonymous"
-	if id, exists := c.Get("user_id"); exists {
-		userID = id.(string)
-	}
+	userID := c.GetString("user_email")
 
 	// Query recent actions for this user
 	rows, err := s.db.QueryContext(c.Request.Context(), `
-		SELECT id, conversation_id, tool_name, arguments, result, success, created_at
+		SELECT id, COALESCE(conversation_id, ''), tool_name, arguments, result, success, created_at
 		FROM assistant_action_log
 		WHERE user_id = $1
 		ORDER BY created_at DESC

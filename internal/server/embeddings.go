@@ -1,11 +1,24 @@
 package server
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/sgbudje/runright-platform/internal/types"
 )
+
+// indexJobEmbedding embeds one completed run; failures are logged, never surfaced to ingest.
+func (s *Server) indexJobEmbedding(summary types.MetricsSummary) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := s.embeddings.IndexJob(ctx, summary); err != nil {
+		fmt.Printf("[embeddings] indexing job %s failed: %v\n", summary.JobID, err)
+	}
+}
 
 // registerEmbeddingRoutes adds embedding-related API endpoints.
 func (s *Server) registerEmbeddingRoutes(rg *gin.RouterGroup) {

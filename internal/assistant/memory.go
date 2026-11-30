@@ -299,7 +299,7 @@ func (a *Assistant) callOllamaRaw(ctx context.Context, system, user string) (str
 	// Temperature and NumPredict set via zero values (Ollama defaults are fine for summaries).
 
 	endpoint := strings.TrimSuffix(a.cfg.BaseURL, "/") + "/api/chat"
-	return a.doRawPost(ctx, endpoint, body, "", func(b []byte) (string, error) {
+	return a.doRawPost(ctx, endpoint, body, nil, func(b []byte) (string, error) {
 		var r respBody
 		if err := json.Unmarshal(b, &r); err != nil {
 			return "", err
@@ -339,8 +339,8 @@ func (a *Assistant) callOpenAIRaw(ctx context.Context, system, user string) (str
 		Temperature: 0.2,
 	})
 
-	return a.doRawPost(ctx, "https://api.openai.com/v1/chat/completions", body,
-		"Bearer "+a.cfg.APIKey, func(b []byte) (string, error) {
+	return a.doRawPost(ctx, providerEndpoint(a.cfg.BaseURL, "https://api.openai.com", "/v1/chat/completions"), body,
+		map[string]string{"Authorization": "Bearer " + a.cfg.APIKey}, func(b []byte) (string, error) {
 			var r respBody
 			if err := json.Unmarshal(b, &r); err != nil {
 				return "", err
@@ -384,8 +384,8 @@ func (a *Assistant) callAnthropicRaw(ctx context.Context, system, user string) (
 		MaxTokens: 512,
 	})
 
-	return a.doRawPost(ctx, "https://api.anthropic.com/v1/messages", body,
-		"", func(b []byte) (string, error) {
+	return a.doRawPost(ctx, providerEndpoint(a.cfg.BaseURL, "https://api.anthropic.com", "/v1/messages"), body,
+		map[string]string{"x-api-key": a.cfg.APIKey, "anthropic-version": "2023-06-01"}, func(b []byte) (string, error) {
 			var r respBody
 			if err := json.Unmarshal(b, &r); err != nil {
 				return "", err
@@ -403,9 +403,8 @@ func (a *Assistant) callAnthropicRaw(ctx context.Context, system, user string) (
 		})
 }
 
-// doRawPost is a shared helper for the raw LLM calls above.
-// authHeader should be "Bearer <key>" for OpenAI, "" for Anthropic (uses x-api-key), "" for Ollama.
-func (a *Assistant) doRawPost(ctx context.Context, url string, body []byte, authHeader string,
+// doRawPost is a shared helper for the raw LLM calls above; headers carry provider auth.
+func (a *Assistant) doRawPost(ctx context.Context, url string, body []byte, headers map[string]string,
 	parse func([]byte) (string, error)) (string, error) {
 
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
@@ -413,12 +412,8 @@ func (a *Assistant) doRawPost(ctx context.Context, url string, body []byte, auth
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if authHeader != "" {
-		req.Header.Set("Authorization", authHeader)
-	}
-	if strings.Contains(url, "anthropic.com") {
-		req.Header.Set("x-api-key", a.cfg.APIKey)
-		req.Header.Set("anthropic-version", "2023-06-01")
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 
 	resp, err := a.client.Do(req)
