@@ -5,6 +5,39 @@ All notable changes to RunRight will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-11-30
+
+### Added
+
+- **RunRight Cloud**: self-serve signup with a dedicated, isolated instance per customer (Fly.io), random friendly workspace slugs, and a signup-method chooser
+- **Fly.io deployment, GitHub App integration, and self-hosting docs**
+- **Workspace branding**: name, logo, accent colour, light/dark theme and font family with live preview
+- **Free-plan usage caps** with a "Request a Quote" flow; plan limits are now environment-configurable and the seat cap is enforced
+- **AI provider settings in the UI**: provider, model and API key configurable from Settings, key encrypted at rest when `RUNRIGHT_ENCRYPTION_KEY` is set
+- **Semantic job retrieval**: `job_embeddings` (pgvector) is created at startup when RAG is enabled, completed jobs are indexed on ingest, and `RUNRIGHT_EMBEDDING_PROVIDER` selects `ollama` or `openai`
+- Dashboard UI embedded in the backend binary for single-app cloud tenants
+
+### Changed
+
+- AI assistant is restricted to RunRight and CI/CD topics
+- `job_embeddings` is no longer assumed by migrations; if pgvector is unavailable RAG is disabled with a startup warning
+- Assistant job tools (snooze, archive, job details, high-waste list, savings report) read from `jobs` and `job_metadata`; snooze and archive ask for a repository when a job ID exists in several
+- Assistant savings snapshot totals monthly cost and savings across the latest run of each job
+
+### Fixed
+
+- Assistant tools queried a table that does not exist (`job_summaries`)
+- Assistant action log failed for tool calls without a conversation and blocked deleting conversations that had logged actions (migration 0028)
+- Assistant summarisation and OpenAI embedding calls ignored a custom base URL and always called the vendor API
+- Assistant savings totals reported only the last row's figures
+- Enterprise SSO (Azure AD/Entra ID, Okta, OIDC) is usable; tenant re-login, claim and provisioning retry issues
+- Session verified with the server before the login screen is shown; GitHub App page no longer loads forever
+
+### Security
+
+- **Assistant tool calls now enforce RBAC.** Each tool requires the same permission as its REST equivalent, and tools are denied when no authorizer is configured. Previously any signed-in user could change roles, policies, ownership and API keys through chat
+- Closed the demo-SSO backdoor on Cloud tenants
+
 ## [1.5.0] - 2026-07-04
 
 ### Added

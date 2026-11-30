@@ -127,6 +127,10 @@ func (a *Assistant) AvailableTools() []Tool {
 						"type":        "string",
 						"description": "The job_id to snooze",
 					},
+					"repository": map[string]interface{}{
+						"type":        "string",
+						"description": "Repository the job belongs to (required only if the job_id exists in several repositories)",
+					},
 					"duration_days": map[string]interface{}{
 						"type":        "integer",
 						"description": "Number of days to snooze (default 7)",
@@ -148,6 +152,10 @@ func (a *Assistant) AvailableTools() []Tool {
 					"job_id": map[string]interface{}{
 						"type":        "string",
 						"description": "The job_id to archive",
+					},
+					"repository": map[string]interface{}{
+						"type":        "string",
+						"description": "Repository the job belongs to (required only if the job_id exists in several repositories)",
 					},
 					"reason": map[string]interface{}{
 						"type":        "string",
@@ -656,6 +664,55 @@ func (a *Assistant) ExecuteTool(ctx context.Context, call ToolCall, userID, conv
 		CreatedAt:      time.Now(),
 	}
 
+	err := a.authorizeTool(ctx, userID, call.Name)
+	if err == nil {
+		result.Result, err = a.dispatchTool(ctx, call, userID)
+	}
+
+	if err != nil {
+		result.Success = false
+		result.Error = err.Error()
+		actionLog.Success = false
+		actionLog.Result = err.Error()
+	} else {
+		result.Success = true
+		actionLog.Success = true
+		actionLog.Result = result.Result
+	}
+
+	// Best-effort audit row; a failure here must not mask the tool outcome but must be visible.
+	if a.db != nil {
+		if _, logErr := a.db.ExecContext(ctx, `
+			INSERT INTO assistant_action_log (id, conversation_id, user_id, tool_name, arguments, result, success, created_at)
+			VALUES ($1, NULLIF($2, ''), $3, $4, $5, $6, $7, $8)
+		`, actionLog.ID, actionLog.ConversationID, actionLog.UserID, actionLog.ToolName,
+			actionLog.Arguments, actionLog.Result, actionLog.Success, actionLog.CreatedAt); logErr != nil {
+			fmt.Printf("[assistant] action log insert failed for %s: %v\n", call.Name, logErr)
+		}
+	}
+
+	return result, nil
+}
+
+// ToolAuthorizer decides whether userID may run the named tool.
+// Returning an error denies the call before any handler runs.
+type ToolAuthorizer func(ctx context.Context, userID, toolName string) error
+
+// SetToolAuthorizer installs the authorization policy. Without one, every tool is denied.
+func (a *Assistant) SetToolAuthorizer(fn ToolAuthorizer) {
+	a.authorize = fn
+}
+
+func (a *Assistant) authorizeTool(ctx context.Context, userID, toolName string) error {
+	if a.authorize == nil {
+		return fmt.Errorf("tool %q denied: no tool authorizer configured", toolName)
+	}
+	return a.authorize(ctx, userID, toolName)
+}
+
+// dispatchTool routes an already-authorized call to its handler.
+func (a *Assistant) dispatchTool(ctx context.Context, call ToolCall, userID string) (string, error) {
+	result := &ToolResult{}
 	var err error
 	switch call.Name {
 	case "create_alert_rule", "create_alert":
@@ -728,27 +785,7 @@ func (a *Assistant) ExecuteTool(ctx context.Context, call ToolCall, userID, conv
 		err = fmt.Errorf("unknown tool: %s", call.Name)
 	}
 
-	if err != nil {
-		result.Success = false
-		result.Error = err.Error()
-		actionLog.Success = false
-		actionLog.Result = err.Error()
-	} else {
-		result.Success = true
-		actionLog.Success = true
-		actionLog.Result = result.Result
-	}
-
-	// Store the action log
-	if a.db != nil {
-		_, _ = a.db.ExecContext(ctx, `
-			INSERT INTO assistant_action_log (id, conversation_id, user_id, tool_name, arguments, result, success, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		`, actionLog.ID, actionLog.ConversationID, actionLog.UserID, actionLog.ToolName,
-			actionLog.Arguments, actionLog.Result, actionLog.Success, actionLog.CreatedAt)
-	}
-
-	return result, nil
+	return result.Result, err
 }
 
 // Tool execution implementations
@@ -974,6 +1011,7 @@ CI jobs exceeding this limit will be flagged.
 func (a *Assistant) executeSnoozeJob(ctx context.Context, args json.RawMessage) (string, error) {
 	var params struct {
 		JobID        string `json:"job_id"`
+		Repository   string `json:"repository"`
 		DurationDays int    `json:"duration_days"`
 		Reason       string `json:"reason"`
 	}
@@ -987,12 +1025,17 @@ func (a *Assistant) executeSnoozeJob(ctx context.Context, args json.RawMessage) 
 
 	snoozeUntil := time.Now().AddDate(0, 0, params.DurationDays)
 
-	_, err := a.db.ExecContext(ctx, `
-		UPDATE job_summaries 
-		SET snoozed_until = $1, snooze_reason = $2
-		WHERE job_id = $3
-	`, snoozeUntil, params.Reason, params.JobID)
+	repo, err := a.resolveJobRepository(ctx, params.JobID, params.Repository)
 	if err != nil {
+		return "", err
+	}
+	if _, err := a.db.ExecContext(ctx, `
+		INSERT INTO job_metadata (job_id, repository, snoozed_until, snooze_reason)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (job_id, repository) DO UPDATE SET
+			snoozed_until = EXCLUDED.snoozed_until,
+			snooze_reason = EXCLUDED.snooze_reason
+	`, params.JobID, repo, snoozeUntil, params.Reason); err != nil {
 		return "", fmt.Errorf("failed to snooze job: %w", err)
 	}
 
@@ -1002,17 +1045,25 @@ func (a *Assistant) executeSnoozeJob(ctx context.Context, args json.RawMessage) 
 
 func (a *Assistant) executeArchiveJob(ctx context.Context, args json.RawMessage) (string, error) {
 	var params struct {
-		JobID  string `json:"job_id"`
-		Reason string `json:"reason"`
+		JobID      string `json:"job_id"`
+		Repository string `json:"repository"`
+		Reason     string `json:"reason"`
 	}
 	if err := json.Unmarshal(args, &params); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
 
-	_, err := a.db.ExecContext(ctx, `
-		UPDATE job_summaries SET archived = true WHERE job_id = $1
-	`, params.JobID)
+	repo, err := a.resolveJobRepository(ctx, params.JobID, params.Repository)
 	if err != nil {
+		return "", err
+	}
+	if _, err := a.db.ExecContext(ctx, `
+		INSERT INTO job_metadata (job_id, repository, archived, archived_at)
+		VALUES ($1, $2, true, NOW())
+		ON CONFLICT (job_id, repository) DO UPDATE SET
+			archived    = true,
+			archived_at = CASE WHEN job_metadata.archived THEN job_metadata.archived_at ELSE NOW() END
+	`, params.JobID, repo); err != nil {
 		return "", fmt.Errorf("failed to archive job: %w", err)
 	}
 
@@ -1040,18 +1091,15 @@ func (a *Assistant) executeGetJobDetails(ctx context.Context, args json.RawMessa
 		TopRecommend    string  `db:"top_recommend"`
 	}
 
-	err := a.db.QueryRowContext(ctx, `
-		SELECT 
-			j.job_id, j.repository, j.run_count, 
-			j.avg_duration_seconds as avg_duration,
-			j.cpu_percent_p95 as cpu_p95, j.mem_used_gib_p95 as mem_p95,
-			COALESCE(j.monthly_savings_usd, 0) as monthly_savings,
-			COALESCE(j.waste_percent, 0) as waste_percent,
-			COALESCE(j.detected_machine, '') as detected_machine,
-			COALESCE(j.top_recommend, '') as top_recommend
-		FROM job_summaries j
-		WHERE j.job_id = $1
-	`, params.JobID).Scan(
+	err := a.db.QueryRowContext(ctx, jobScoresCTE+`
+		SELECT s.job_id, s.repository, s.run_count, COALESCE(s.avg_duration, 0),
+			s.cpu_p95, s.mem_p95, s.monthly_savings, s.waste_percent,
+			s.detected_machine, s.top_recommend
+		FROM scored s
+		WHERE s.job_id = $2
+		ORDER BY s.run_count DESC
+		LIMIT 1
+	`, allTimeDays, params.JobID).Scan(
 		&result.JobID, &result.Repository, &result.RunCount,
 		&result.AvgDuration, &result.CPUP95, &result.MemP95,
 		&result.MonthlySavings, &result.WastePercent,
@@ -1093,18 +1141,21 @@ func (a *Assistant) executeListHighWasteJobs(ctx context.Context, args json.RawM
 		params.Limit = 10
 	}
 
-	query := `
-		SELECT job_id, repository, waste_percent, monthly_savings_usd
-		FROM job_summaries
-		WHERE waste_percent >= $1 AND archived = false AND snoozed_until IS NULL
+	query := jobScoresCTE + `
+		SELECT s.job_id, s.repository, s.waste_percent, s.monthly_savings
+		FROM scored s
+		LEFT JOIN job_metadata m ON m.job_id = s.job_id AND m.repository = s.repository
+		WHERE s.waste_percent >= $2
+		  AND COALESCE(m.archived, false) = false
+		  AND (m.snoozed_until IS NULL OR m.snoozed_until <= NOW())
 	`
-	queryArgs := []interface{}{params.MinWastePercent}
+	queryArgs := []interface{}{allTimeDays, params.MinWastePercent}
 
 	if params.Repository != "" {
-		query += " AND repository = $2"
+		query += " AND s.repository = $3"
 		queryArgs = append(queryArgs, params.Repository)
 	}
-	query += " ORDER BY monthly_savings_usd DESC LIMIT $" + fmt.Sprintf("%d", len(queryArgs)+1)
+	query += " ORDER BY s.monthly_savings DESC LIMIT $" + fmt.Sprintf("%d", len(queryArgs)+1)
 	queryArgs = append(queryArgs, params.Limit)
 
 	rows, err := a.db.QueryContext(ctx, query, queryArgs...)
@@ -1149,19 +1200,19 @@ func (a *Assistant) executeGenerateSavingsReport(ctx context.Context, args json.
 	}
 
 	// Aggregate savings data
-	query := `
-		SELECT 
-			COUNT(*) as total_jobs,
-			COUNT(*) FILTER (WHERE monthly_savings_usd > 0) as jobs_with_savings,
-			COALESCE(SUM(monthly_savings_usd), 0) as total_monthly_savings,
-			COALESCE(AVG(waste_percent), 0) as avg_waste
-		FROM job_summaries
-		WHERE archived = false
+	query := jobScoresCTE + `
+		SELECT COUNT(*),
+			COUNT(*) FILTER (WHERE s.monthly_savings > 0),
+			COALESCE(SUM(s.monthly_savings), 0),
+			COALESCE(AVG(s.waste_percent), 0)
+		FROM scored s
+		LEFT JOIN job_metadata m ON m.job_id = s.job_id AND m.repository = s.repository
+		WHERE COALESCE(m.archived, false) = false
 	`
-	queryArgs := []interface{}{}
+	queryArgs := []interface{}{params.TimeRangeDays}
 
 	if params.Repository != "" {
-		query += " AND repository = $1"
+		query += " AND s.repository = $2"
 		queryArgs = append(queryArgs, params.Repository)
 	}
 
@@ -1173,6 +1224,9 @@ func (a *Assistant) executeGenerateSavingsReport(ctx context.Context, args json.
 	)
 	if err != nil {
 		return "", fmt.Errorf("query failed: %w", err)
+	}
+	if totalJobs == 0 {
+		return "No completed jobs found for the selected range.", nil
 	}
 
 	var sb strings.Builder

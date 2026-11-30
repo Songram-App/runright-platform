@@ -146,6 +146,7 @@ func (s *Server) loadAssistant(ctx context.Context) *assistant.Assistant {
 // assistant instance.
 func (s *Server) reloadAssistant(ctx context.Context) {
 	a := s.loadAssistant(ctx)
+	a.SetToolAuthorizer(s.authorizeAssistantTool)
 	if s.embeddings != nil && s.embeddings.IsConfigured() {
 		a.SetEmbeddingService(s.embeddings)
 	}

@@ -68,6 +68,14 @@ func NewProvider(providerType LLMProvider, cfg ProviderConfig) Provider {
 // OpenAI Provider
 // ═══════════════════════════════════════════════════════════════════════════════
 
+// providerEndpoint joins path onto baseURL, falling back to defaultBase when none is configured.
+func providerEndpoint(baseURL, defaultBase, path string) string {
+	if baseURL == "" {
+		baseURL = defaultBase
+	}
+	return strings.TrimSuffix(baseURL, "/") + path
+}
+
 type openAIProvider struct {
 	cfg ProviderConfig
 }
@@ -124,10 +132,7 @@ func (p *openAIProvider) Chat(ctx context.Context, req ChatCompletionRequest, ex
 		maxIter = 5
 	}
 
-	endpoint := "https://api.openai.com/v1/chat/completions"
-	if p.cfg.BaseURL != "" {
-		endpoint = strings.TrimSuffix(p.cfg.BaseURL, "/") + "/v1/chat/completions"
-	}
+	endpoint := providerEndpoint(p.cfg.BaseURL, "https://api.openai.com", "/v1/chat/completions")
 
 	// Tool execution loop
 	for iteration := 0; iteration < maxIter; iteration++ {
@@ -274,10 +279,7 @@ func (p *anthropicProvider) Chat(ctx context.Context, req ChatCompletionRequest,
 		maxIter = 5
 	}
 
-	endpoint := "https://api.anthropic.com/v1/messages"
-	if p.cfg.BaseURL != "" {
-		endpoint = strings.TrimSuffix(p.cfg.BaseURL, "/") + "/v1/messages"
-	}
+	endpoint := providerEndpoint(p.cfg.BaseURL, "https://api.anthropic.com", "/v1/messages")
 
 	// Tool execution loop
 	for iteration := 0; iteration < maxIter; iteration++ {

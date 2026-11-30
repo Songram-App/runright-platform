@@ -44,24 +44,68 @@ type Service struct {
 
 // New creates a new embedding service.
 func New(db *sql.DB, cfg Config) *Service {
-	if cfg.Dimensions == 0 {
-		cfg.Dimensions = 768 // Default for nomic-embed-text
+	// Pick the provider first so model, dimensions and base URL defaults match it.
+	// An API key without a base URL means hosted OpenAI; anything else defaults to Ollama.
+	if cfg.Provider == "" {
+		if cfg.APIKey != "" && cfg.BaseURL == "" {
+			cfg.Provider = ProviderOpenAI
+		} else {
+			cfg.Provider = ProviderOllama
+		}
 	}
-	if cfg.Model == "" {
-		cfg.Model = "nomic-embed-text"
-	}
-	if cfg.BaseURL == "" {
-		cfg.BaseURL = "http://localhost:11434"
-	}
-	// Default to Ollama if provider not specified but BaseURL is
-	if cfg.Provider == "" && cfg.BaseURL != "" {
-		cfg.Provider = ProviderOllama
+	switch cfg.Provider {
+	case ProviderOpenAI:
+		if cfg.Model == "" {
+			cfg.Model = "text-embedding-3-small"
+		}
+		if cfg.Dimensions == 0 {
+			cfg.Dimensions = 1536
+		}
+	default:
+		if cfg.Model == "" {
+			cfg.Model = "nomic-embed-text"
+		}
+		if cfg.Dimensions == 0 {
+			cfg.Dimensions = 768
+		}
+		if cfg.BaseURL == "" {
+			cfg.BaseURL = "http://localhost:11434"
+		}
 	}
 	return &Service{
 		db:     db,
 		cfg:    cfg,
 		client: &http.Client{Timeout: 60 * time.Second},
 	}
+}
+
+// EnsureSchema creates the pgvector extension and job_embeddings table if missing.
+// It runs at startup rather than as a migration so installing pgvector later still works.
+// The embedding column is untyped-dimension, so changing embedding models requires reindexing.
+func (s *Service) EnsureSchema(ctx context.Context) error {
+	stmts := []string{
+		`CREATE EXTENSION IF NOT EXISTS vector`,
+		`CREATE TABLE IF NOT EXISTS job_embeddings (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			job_id TEXT NOT NULL,
+			repository TEXT NOT NULL DEFAULT '',
+			embedded_text TEXT NOT NULL,
+			embedding vector NOT NULL,
+			start_time TIMESTAMPTZ NOT NULL,
+			duration_seconds INTEGER,
+			cost_usd DOUBLE PRECISION,
+			machine_type TEXT,
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			UNIQUE (job_id, start_time)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_job_embeddings_repository ON job_embeddings(repository)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("ensure embeddings schema: %w", err)
+		}
+	}
+	return nil
 }
 
 // NewFromEnv creates an embedding service using environment variables.
@@ -204,7 +248,11 @@ func (s *Service) embedOpenAI(ctx context.Context, text string) ([]float32, erro
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://api.openai.com/v1/embeddings", bytes.NewReader(body))
+	endpoint := "https://api.openai.com"
+	if s.cfg.BaseURL != "" {
+		endpoint = s.cfg.BaseURL
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", strings.TrimSuffix(endpoint, "/")+"/v1/embeddings", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}

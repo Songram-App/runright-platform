@@ -49,6 +49,7 @@ type Assistant struct {
 	client     *http.Client
 	embeddings EmbeddingService
 	provider   Provider // Abstracted LLM provider
+	authorize  ToolAuthorizer
 }
 
 // New creates a new Assistant with the given config.
@@ -115,9 +116,11 @@ func NewFromEnv(db *sql.DB) *Assistant {
 	})
 }
 
-// SetEmbeddingService sets the embedding service for RAG.
+// SetEmbeddingService sets the embedding service and enables RAG when it is non-nil.
+// Call before the assistant is shared across requests.
 func (a *Assistant) SetEmbeddingService(svc EmbeddingService) {
 	a.embeddings = svc
+	a.cfg.UseRAG = svc != nil
 }
 
 // IsConfigured returns true if the assistant is properly configured.
@@ -270,7 +273,7 @@ func (a *Assistant) Chat(ctx context.Context, req types.ChatRequest, userID stri
 	history := trimHistory(mem.RecentMessages, budgets.historyBudget)
 
 	// Call LLM with compacted memory summary injected alongside history.
-	response, err := a.callLLM(ctx, mem.Summary, history, assistantCtx, req.Message, userID)
+	response, err := a.callLLM(ctx, convID, mem.Summary, history, assistantCtx, req.Message, userID)
 	if err != nil {
 		return nil, fmt.Errorf("call LLM: %w", err)
 	}
@@ -323,6 +326,9 @@ func (a *Assistant) buildContext(ctx context.Context, repository, jobID, userMes
 	if a.cfg.UseRAG && a.embeddings != nil && a.embeddings.IsConfigured() {
 		// Semantic search for relevant jobs
 		results, err := a.embeddings.Search(ctx, userMessage, 20, repository)
+		if err != nil {
+			fmt.Printf("[assistant] semantic search failed, using plain context: %v\n", err)
+		}
 		if err == nil && len(results) > 0 {
 			// Add semantic search results to context
 			var relevantText strings.Builder
@@ -478,45 +484,25 @@ func (a *Assistant) fetchJobsWithRecommendations(ctx context.Context, repository
 	return jobs, recommendations, rows.Err()
 }
 
-// fetchSavingsSummary calculates current savings opportunities.
+// savingsWindowDays bounds which jobs count toward the savings snapshot.
+const savingsWindowDays = 30
+
+// fetchSavingsSummary totals monthly cost and potential savings across the latest run of
+// each job (from its top stored recommendation) and lists the largest opportunities.
 func (a *Assistant) fetchSavingsSummary(ctx context.Context, repository string) (*types.SavingsSnapshot, error) {
-	query := `
-		WITH job_costs AS (
-			SELECT 
-				summary->>'job_id' as job_id,
-				summary->>'repository' as repository,
-				(summary->'detected_machine'->>'on_demand_price_per_hour')::numeric * 
-					(summary->>'duration_seconds')::numeric / 3600 as current_cost,
-				CASE WHEN recommendations IS NOT NULL AND jsonb_array_length(recommendations) > 0
-					THEN (recommendations->0->'machine'->>'on_demand_price_per_hour')::numeric *
-						(summary->>'duration_seconds')::numeric / 3600
-					ELSE (summary->'detected_machine'->>'on_demand_price_per_hour')::numeric * 
-						(summary->>'duration_seconds')::numeric / 3600
-				END as recommended_cost,
-				recommendations->0->'machine'->>'id' as recommended_machine
-			FROM jobs
-			WHERE summary->'detected_machine'->>'on_demand_price_per_hour' IS NOT NULL
+	query := jobScoresCTE + `
+		SELECT s.job_id, s.repository, s.current_monthly, s.monthly_savings, s.top_recommend,
+		       SUM(s.current_monthly) OVER (), SUM(s.monthly_savings) OVER ()
+		FROM scored s
+		LEFT JOIN job_metadata m ON m.job_id = s.job_id AND m.repository = s.repository
+		WHERE COALESCE(m.archived, false) = false
 	`
-	args := []any{}
+	args := []any{savingsWindowDays}
 	if repository != "" {
-		query += " AND summary->>'repository' = $1"
+		query += " AND s.repository = $2"
 		args = append(args, repository)
 	}
-	query += `
-		)
-		SELECT 
-			COALESCE(SUM(current_cost), 0) as total_current,
-			COALESCE(SUM(recommended_cost), 0) as total_recommended,
-			job_id,
-			repository,
-			current_cost,
-			recommended_cost,
-			recommended_machine
-		FROM job_costs
-		GROUP BY job_id, repository, current_cost, recommended_cost, recommended_machine
-		ORDER BY (current_cost - recommended_cost) DESC
-		LIMIT 20
-	`
+	query += " ORDER BY s.monthly_savings DESC, s.job_id LIMIT 20"
 
 	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -524,40 +510,45 @@ func (a *Assistant) fetchSavingsSummary(ctx context.Context, repository string) 
 	}
 	defer rows.Close()
 
-	var totalCurrent, totalRecommended float64
+	var totalCurrent, totalSavings float64
 	var opportunities []types.SavingsOpportunity
+	found := false
 
 	for rows.Next() {
-		var tc, tr float64
+		found = true
 		var opp types.SavingsOpportunity
-		var recMachine sql.NullString
-		if err := rows.Scan(&tc, &tr, &opp.JobID, &opp.Repository, &opp.CurrentCostUSD, &opp.RecommendedCostUSD, &recMachine); err != nil {
+		var current, savings float64
+		if err := rows.Scan(&opp.JobID, &opp.Repository, &current, &savings, &opp.RecommendedMachine, &totalCurrent, &totalSavings); err != nil {
 			return nil, err
 		}
-		totalCurrent = tc
-		totalRecommended = tr
-		opp.SavingsUSD = opp.CurrentCostUSD - opp.RecommendedCostUSD
-		if opp.CurrentCostUSD > 0 {
-			opp.SavingsPercent = (opp.SavingsUSD / opp.CurrentCostUSD) * 100
+		if savings <= 0 {
+			continue
 		}
-		if recMachine.Valid {
-			opp.RecommendedMachine = recMachine.String
+		opp.CurrentCostUSD = current
+		opp.RecommendedCostUSD = current - savings
+		opp.SavingsUSD = savings
+		if current > 0 {
+			opp.SavingsPercent = savings / current * 100
 		}
-		if opp.SavingsUSD > 0 {
-			opportunities = append(opportunities, opp)
-		}
+		opportunities = append(opportunities, opp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, nil
 	}
 
 	snapshot := &types.SavingsSnapshot{
 		TotalCurrentCostUSD:      totalCurrent,
-		TotalPotentialSavingsUSD: totalCurrent - totalRecommended,
+		TotalPotentialSavingsUSD: totalSavings,
 		TopSavingsOpportunities:  opportunities,
 	}
 	if totalCurrent > 0 {
-		snapshot.SavingsPercent = (snapshot.TotalPotentialSavingsUSD / totalCurrent) * 100
+		snapshot.SavingsPercent = totalSavings / totalCurrent * 100
 	}
 
-	return snapshot, rows.Err()
+	return snapshot, nil
 }
 
 // fetchPolicies retrieves policy rules.
@@ -669,7 +660,7 @@ func (a *Assistant) fetchRepositories(ctx context.Context) ([]string, error) {
 // callLLM sends the request to the configured LLM provider using the provider interface.
 // memorySummary is the compacted digest of older conversation turns; it is injected
 // as an additional system message so the model retains long-term context efficiently.
-func (a *Assistant) callLLM(ctx context.Context, memorySummary string, history []types.ChatMessage, assistantCtx *types.AssistantContext, userMessage string, userID string) (string, error) {
+func (a *Assistant) callLLM(ctx context.Context, convID, memorySummary string, history []types.ChatMessage, assistantCtx *types.AssistantContext, userMessage string, userID string) (string, error) {
 	// Detect if this is an action request that should force tool use
 	forceToolUse := isActionRequest(userMessage)
 
@@ -688,7 +679,7 @@ func (a *Assistant) callLLM(ctx context.Context, memorySummary string, history [
 
 	// Use the provider to execute the chat with tool support
 	return a.provider.Chat(ctx, req, func(ctx context.Context, call ToolCall) (*ToolResult, error) {
-		return a.ExecuteTool(ctx, call, userID, "")
+		return a.ExecuteTool(ctx, call, userID, convID)
 	})
 }
 

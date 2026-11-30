@@ -95,7 +95,11 @@ type Role struct {
 //   - DB-issued API key user  → looked up from sso_users or team_members
 //   - Unknown / no match      → "viewer" (deny writes by default)
 func (s *Server) getUserRole(ctx context.Context, c *gin.Context) string {
-	email := getUserEmail(c)
+	return s.getUserRoleByEmail(ctx, getUserEmail(c))
+}
+
+// getUserRoleByEmail is getUserRole for callers that only have the identity (e.g. assistant tools).
+func (s *Server) getUserRoleByEmail(ctx context.Context, email string) string {
 	// No email (unauthenticated), the internal "system" actor, or the dev-bypass
 	// placeholder set by authMiddleware when no API key is configured → full owner access.
 	if email == "system" || email == "" || email == "dev@runright.io" {
